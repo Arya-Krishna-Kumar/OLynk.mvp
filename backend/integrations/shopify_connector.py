@@ -6,15 +6,18 @@ import requests
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
 import os
+from .base_connector import BaseConnector
 
-class ShopifyConnector:
+class ShopifyConnector(BaseConnector):
     """Shopify API connector for reading order data"""
     
-    def __init__(self):
-        # These should be set from environment or configuration
-        self.client_id = os.getenv('SHOPIFY_CLIENT_ID', '')
-        self.client_secret = os.getenv('SHOPIFY_CLIENT_SECRET', '')
-        self.redirect_uri = os.getenv('SHOPIFY_REDIRECT_URI', 'http://localhost:8000/api/integrations/shopify/callback')
+    def __init__(self, tenant_id: str, credentials: Dict[str, Any]):
+        super().__init__(tenant_id, credentials)
+        self.shop_name = credentials.get('shop_name', '').replace('.myshopify.com', '')
+        self.access_token = credentials.get('access_token', '')
+        self.client_id = credentials.get('client_id') or os.getenv('SHOPIFY_CLIENT_ID', '')
+        self.client_secret = credentials.get('client_secret') or os.getenv('SHOPIFY_CLIENT_SECRET', '')
+        self.redirect_uri = credentials.get('redirect_uri') or os.getenv('SHOPIFY_REDIRECT_URI', 'http://localhost:8000/api/integrations/shopify/callback')
         
     def get_authorization_url(self, shop_name: str, scopes: List[str] = ['read_orders']) -> str:
         """
@@ -75,10 +78,16 @@ class ShopifyConnector:
             print(f"Error exchanging code for token: {e}")
             raise
     
+    def test_connection(self) -> bool:
+        """Test if Shopify connection is working"""
+        try:
+            orders = self.get_orders(limit=1)
+            return True
+        except:
+            return False
+    
     def get_orders(
         self, 
-        shop_name: str, 
-        access_token: str, 
         limit: int = 50,
         created_at_min: Optional[datetime] = None
     ) -> List[Dict[str, Any]]:
@@ -94,8 +103,7 @@ class ShopifyConnector:
         Returns:
             List of order dictionaries
         """
-        shop_name = shop_name.replace('.myshopify.com', '')
-        shop_url = f"{shop_name}.myshopify.com"
+        shop_url = f"{self.shop_name}.myshopify.com"
         
         api_url = f"https://{shop_url}/admin/api/2024-01/orders.json"
         
@@ -108,7 +116,7 @@ class ShopifyConnector:
             params['created_at_min'] = created_at_min.isoformat()
         
         headers = {
-            'X-Shopify-Access-Token': access_token,
+            'X-Shopify-Access-Token': self.access_token,
             'Content-Type': 'application/json'
         }
         
@@ -120,6 +128,32 @@ class ShopifyConnector:
         except requests.exceptions.RequestException as e:
             print(f"Error fetching orders: {e}")
             raise
+    
+    def fetch_orders(self, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """Fetch orders from Shopify"""
+        return self.get_orders(limit=250, created_at_min=since)
+    
+    def fetch_payments(self, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """Shopify payments are included in orders"""
+        orders = self.fetch_orders(since)
+        payments = []
+        for order in orders:
+            if order.get('financial_status') == 'paid':
+                payments.append({
+                    'payment_id': f"shopify_{order.get('id')}",
+                    'order_id': str(order.get('id')),
+                    'amount': float(order.get('total_price', 0)),
+                    'currency': order.get('currency', 'USD'),
+                    'payment_date': order.get('created_at'),
+                    'status': 'completed',
+                    'payment_method': order.get('payment_gateway_names', ['unknown'])[0] if order.get('payment_gateway_names') else 'unknown',
+                    'raw_data': order
+                })
+        return payments
+    
+    def transform_order(self, shopify_order: Dict[str, Any]) -> Dict[str, Any]:
+        """Transform Shopify order to internal schema"""
+        return self.transform_order_to_internal_schema(shopify_order)
     
     def transform_order_to_internal_schema(self, shopify_order: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -185,67 +219,4 @@ class ShopifyConnector:
         
         return transformed
     
-    def sync_orders(
-        self,
-        shop_name: str,
-        access_token: str,
-        last_sync_date: Optional[datetime] = None
-    ) -> Dict[str, Any]:
-        """
-        Synchronize orders from Shopify
-        
-        Args:
-            shop_name: Shopify shop name
-            access_token: OAuth access token
-            last_sync_date: Last successful sync timestamp (to only get new orders)
-            
-        Returns:
-            Dictionary with sync results including order count and transformed data
-        """
-        try:
-            # Fetch orders
-            orders = self.get_orders(
-                shop_name=shop_name,
-                access_token=access_token,
-                limit=250,
-                created_at_min=last_sync_date
-            )
-            
-            # Transform orders to internal schema
-            transformed_orders = [
-                self.transform_order_to_internal_schema(order)
-                for order in orders
-            ]
-            
-            return {
-                'success': True,
-                'order_count': len(transformed_orders),
-                'orders': transformed_orders,
-                'sync_date': datetime.now().isoformat()
-            }
-            
-        except Exception as e:
-            return {
-                'success': False,
-                'error': str(e),
-                'order_count': 0,
-                'orders': []
-            }
-    
-    def test_connection(self, shop_name: str, access_token: str) -> bool:
-        """
-        Test if Shopify connection is working
-        
-        Args:
-            shop_name: Shopify shop name
-            access_token: OAuth access token
-            
-        Returns:
-            True if connection is successful
-        """
-        try:
-            orders = self.get_orders(shop_name, access_token, limit=1)
-            return True
-        except:
-            return False
 

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 from contextlib import asynccontextmanager
 import uvicorn
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import csv
@@ -245,47 +245,76 @@ class Agent(BaseModel):
     description: str
     status: str
 
-# ==================== SUPABASE AUTHENTICATION ====================
+# ==================== AUTHENTICATION (Using Auth Wrapper) ====================
 # Security scheme for JWT tokens
 security = HTTPBearer()
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Verify Supabase Auth token and return current user"""
+    """
+    Verify token and return current user with tenant_id.
+    Uses auth wrapper service for abstraction.
+    """
     token = credentials.credentials
+    
+    # 🔥 Temporary dev bypass for testing (remove in production!)
+    if token == "dev-test-token":
+        # Get a default tenant_id from database for dev testing
+        if supabase:
+            try:
+                # Try to get the first tenant
+                tenant_result = supabase.table("tenants").select("id").limit(1).execute()
+                if tenant_result.data and len(tenant_result.data) > 0:
+                    tenant_id = tenant_result.data[0]["id"]
+                else:
+                    # If no tenant exists, create a default one
+                    tenant_result = supabase.table("tenants").insert({
+                        "name": "Dev Tenant",
+                        "slug": "dev-tenant",
+                        "is_active": True
+                    }).execute()
+                    tenant_id = tenant_result.data[0]["id"] if tenant_result.data else None
+                
+                return {
+                    "id": "dev-user-id",
+                    "email": "dev@test.com",
+                    "tenant_id": tenant_id,
+                    "first_name": "Dev",
+                    "last_name": "User",
+                    "role": "user"
+                }
+            except Exception as e:
+                print(f"Dev bypass error: {e}")
+                # Fall through to normal auth if tenant lookup fails
+        else:
+            # If Supabase not available, return mock user without tenant_id
+            return {
+                "id": "dev-user-id",
+                "email": "dev@test.com",
+                "tenant_id": None,
+                "first_name": "Dev",
+                "last_name": "User",
+                "role": "user"
+            }
     
     if not supabase:
         raise HTTPException(status_code=500, detail="Database not available")
     
     try:
-        # Create a Supabase client with the token to verify it
-        # We'll use the auth.get_user() method with the token
-        from supabase import create_client
-        temp_client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
-        temp_client.auth.set_session(access_token=token, refresh_token="")  # Just verify access token
+        from services.auth_service import get_auth_service
         
-        # Get user from token
-        auth_response = temp_client.auth.get_user(token)
+        auth_service = get_auth_service()
+        user = auth_service.verify_token(token)
         
-        if not auth_response.user:
+        if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
             )
         
-        user = auth_response.user
-        
-        # Get user metadata (first_name, last_name, etc.)
-        user_metadata = user.user_metadata or {}
-        
-        return {
-            "id": user.id,
-            "email": user.email,
-            "first_name": user_metadata.get("first_name"),
-            "last_name": user_metadata.get("last_name"),
-            "role": user_metadata.get("role", "user"),
-            "account_id": user_metadata.get("account_id", 1)
-        }
+        return user
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Auth error: {e}")
         raise HTTPException(
@@ -293,6 +322,19 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
             detail="Invalid authentication credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+async def get_current_tenant_id(current_user: dict = Depends(get_current_user)) -> str:
+    """
+    Get current tenant_id from authenticated user.
+    This is the key function for tenant isolation.
+    """
+    tenant_id = current_user.get("tenant_id")
+    if not tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User not associated with a tenant"
+        )
+    return tenant_id
 
 @app.get("/api/auth/me")
 async def get_current_user_info(current_user: dict = Depends(get_current_user)):
@@ -2372,7 +2414,10 @@ async def create_customer_segments(request: SegmentRequest):
 from integrations.shopify_connector import ShopifyConnector
 
 @app.post("/api/integrations/shopify/authorize")
-async def shopify_authorize(request: dict):
+async def shopify_authorize(
+    request: dict,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
     """Generate Shopify OAuth authorization URL"""
     try:
         shop_name = request.get('shop_name')
@@ -2380,7 +2425,8 @@ async def shopify_authorize(request: dict):
         if not shop_name:
             raise HTTPException(status_code=400, detail="Shop name is required")
         
-        connector = ShopifyConnector()
+        from integrations.shopify_connector import ShopifyConnector
+        connector = ShopifyConnector(tenant_id, {})
         auth_url = connector.get_authorization_url(shop_name)
         
         return {
@@ -2391,20 +2437,27 @@ async def shopify_authorize(request: dict):
         raise HTTPException(status_code=500, detail=f"Failed to generate authorization URL: {str(e)}")
 
 @app.get("/api/integrations/shopify/callback")
-async def shopify_callback(shop: str, code: str):
+async def shopify_callback(
+    shop: str, 
+    code: str,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
     """Handle Shopify OAuth callback and store credentials"""
     try:
         if not supabase:
             raise HTTPException(status_code=500, detail="Supabase not available")
         
-        connector = ShopifyConnector()
+        from integrations.shopify_connector import ShopifyConnector
+        connector = ShopifyConnector(tenant_id, {})
         token_data = connector.exchange_code_for_token(shop, code)
         
-        # Store credentials in integrations table
+        # Store credentials in integrations table with tenant_id
         integration_data = {
+            "tenant_id": tenant_id,
             "integration_type": "shopify",
             "connection_name": shop,
             "credentials": {
+                "shop_name": shop,
                 "access_token": token_data.get("access_token"),
                 "scope": token_data.get("scope")
             },
@@ -2632,13 +2685,15 @@ async def search(q: str = ""):
         return {"results": []}
 
 @app.get("/api/integrations")
-async def get_integrations():
-    """Get all integrations"""
+async def get_integrations(tenant_id: str = Depends(get_current_tenant_id)):
+    """Get all integrations for current tenant"""
     try:
         if not supabase:
             return {"integrations": []}
         
-        result = supabase.table(TABLES["integrations"]).select("*").execute()
+        result = supabase.table(TABLES["integrations"]).select("*").eq(
+            "tenant_id", tenant_id
+        ).execute()
         
         return {
             "success": True,
@@ -2646,6 +2701,278 @@ async def get_integrations():
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get integrations: {str(e)}")
+
+# ==================== INTEGRATIONS MANAGEMENT (Multi-Tenant) ====================
+
+@app.post("/api/integrations/sync/{integration_id}")
+async def sync_integration(
+    integration_id: str,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """Manually trigger sync for a specific integration"""
+    try:
+        from services.sync_service import get_sync_service
+        
+        sync_service = get_sync_service()
+        result = sync_service.sync_integration(integration_id, tenant_id)
+        
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to sync integration: {str(e)}")
+
+@app.post("/api/integrations/sync-all")
+async def sync_all_integrations(tenant_id: str = Depends(get_current_tenant_id)):
+    """Manually trigger sync for all active integrations"""
+    try:
+        from services.sync_service import get_sync_service
+        
+        sync_service = get_sync_service()
+        result = sync_service.sync_all_integrations(tenant_id)
+        
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to sync integrations: {str(e)}")
+
+@app.get("/api/integrations/{integration_id}/status")
+async def get_integration_status(
+    integration_id: str,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """Get sync status for a specific integration"""
+    try:
+        if not supabase:
+            raise HTTPException(status_code=500, detail="Supabase not available")
+        
+        result = supabase.table(TABLES["integrations"]).select("*").eq(
+            "id", integration_id
+        ).eq("tenant_id", tenant_id).execute()
+        
+        if not result.data or len(result.data) == 0:
+            raise HTTPException(status_code=404, detail="Integration not found")
+        
+        integration = result.data[0]
+        
+        return {
+            "success": True,
+            "integration_id": integration_id,
+            "sync_status": integration.get("sync_status"),
+            "last_sync": integration.get("last_sync"),
+            "is_active": integration.get("is_active")
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get integration status: {str(e)}")
+
+# ==================== TESTING ENDPOINTS (No API Credentials Needed) ====================
+
+class TestIntegrationRequest(BaseModel):
+    num_orders: Optional[int] = 10
+    num_payments: Optional[int] = 10
+
+@app.post("/api/integrations/test/create")
+async def create_test_integration(
+    request: Optional[TestIntegrationRequest] = None,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """
+    Create a test integration that generates mock data.
+    Perfect for testing without real API credentials!
+    """
+    try:
+        if not supabase:
+            raise HTTPException(status_code=500, detail="Supabase not available")
+        
+        # Get values from request body or use defaults
+        if request:
+            num_orders = int(request.num_orders) if request.num_orders is not None else 10
+            num_payments = int(request.num_payments) if request.num_payments is not None else 10
+        else:
+            num_orders = 10
+            num_payments = 10
+        
+        print(f"[DEBUG] Creating test integration with num_orders={num_orders}, num_payments={num_payments}")
+        
+        # Create test integration - use 'credentials' column (not 'config')
+        integration_data = {
+            "tenant_id": tenant_id,
+            "integration_type": "test", 
+            "source_type": "test",
+            "connection_name": "Test Integration (Mock Data)",
+            "credentials": {
+                "test_mode": True,
+                "source_type": "test",
+                "num_orders": num_orders,
+                "num_payments": num_payments,
+                "start_date": (datetime.now() - timedelta(days=30)).isoformat()
+            },
+            "is_active": True,
+            "sync_status": "ready"
+        }
+        
+        print(f"[DEBUG] Integration data: {integration_data}")
+        
+        result = supabase.table(TABLES["integrations"]).insert(integration_data).execute()
+        
+        if not result.data or len(result.data) == 0:
+            raise HTTPException(
+                status_code=500, 
+                detail="Integration was not created. Check backend logs and database permissions."
+            )
+        
+        # Verify credentials were saved
+        saved_integration = result.data[0]
+        saved_credentials = saved_integration.get("credentials", {})
+        print(f"[DEBUG] Saved credentials: {saved_credentials}")
+        print(f"[DEBUG] Saved num_orders: {saved_credentials.get('num_orders')}")
+        print(f"[DEBUG] Saved num_payments: {saved_credentials.get('num_payments')}")
+        
+        return {
+            "success": True,
+            "message": "Test integration created successfully",
+            "integration_id": result.data[0]["id"],
+            "tenant_id": tenant_id,
+            "saved_config": {
+                "num_orders": saved_credentials.get("num_orders"),
+                "num_payments": saved_credentials.get("num_payments")
+            },
+            "note": "This integration generates mock data - no API credentials needed!"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        error_details = traceback.format_exc()
+        print(f"Error creating integration: {error_details}")
+        raise HTTPException(
+            status_code=500, 
+            detail=f"Failed to create test integration: {str(e)}. Check backend console for details."
+        )
+
+@app.post("/api/integrations/test/sync/{integration_id}")
+async def test_sync_integration(
+    integration_id: str,
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """
+    Test sync a specific integration (works with test integrations).
+    This will generate mock data and process it through the entire ETL pipeline.
+    """
+    try:
+        from services.sync_service import get_sync_service
+        
+        # First verify the integration exists
+        if not supabase:
+            raise HTTPException(status_code=500, detail="Supabase not available")
+        
+        integration_check = supabase.table(TABLES["integrations"]).select("*").eq(
+            "id", integration_id
+        ).eq("tenant_id", tenant_id).execute()
+        
+        if not integration_check.data or len(integration_check.data) == 0:
+            raise HTTPException(
+                status_code=404, 
+                detail=f"Integration not found. Integration ID: {integration_id}, Tenant ID: {tenant_id}"
+            )
+        
+        sync_service = get_sync_service()
+        result = sync_service.sync_integration(integration_id, tenant_id)
+        
+        if not result.get("success", False):
+            raise HTTPException(
+                status_code=400,
+                detail=result.get("error", "Sync failed")
+            )
+        
+        return {
+            **result,
+            "message": "Test sync completed! Check raw_orders, raw_payments, orders, and payments tables."
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to test sync: {str(e)}")
+
+@app.get("/api/integrations/debug/list")
+async def list_all_integrations(
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """
+    Debug endpoint: List all integrations for your tenant.
+    Useful for finding the correct integration_id.
+    """
+    try:
+        if not supabase:
+            raise HTTPException(status_code=500, detail="Supabase not available")
+        
+        result = supabase.table(TABLES["integrations"]).select("*").eq(
+            "tenant_id", tenant_id
+        ).execute()
+        
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "count": len(result.data) if result.data else 0,
+            "integrations": result.data or [],
+            "message": "Use the 'id' field from any integration to sync it"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to list integrations: {str(e)}")
+
+@app.get("/api/integrations/test/data")
+async def get_test_data_summary(
+    tenant_id: str = Depends(get_current_tenant_id)
+):
+    """
+    Get summary of test data in the system.
+    Shows counts from raw tables, processed tables, and staging views.
+    """
+    try:
+        if not supabase:
+            raise HTTPException(status_code=500, detail="Supabase not available")
+        
+        # Count raw orders
+        raw_orders_count = supabase.table("raw_orders").select("id", count="exact").eq(
+            "tenant_id", tenant_id
+        ).execute()
+        
+        # Count raw payments
+        raw_payments_count = supabase.table("raw_payments").select("id", count="exact").eq(
+            "tenant_id", tenant_id
+        ).execute()
+        
+        # Count processed orders
+        orders_count = supabase.table("orders").select("id", count="exact").eq(
+            "tenant_id", tenant_id
+        ).execute()
+        
+        # Count processed payments
+        payments_count = supabase.table("payments").select("id", count="exact").eq(
+            "tenant_id", tenant_id
+        ).execute()
+        
+        # Get sample from staging view
+        try:
+            sample_orders = supabase.table("stg_orders").select("*").eq(
+                "tenant_id", tenant_id
+            ).limit(5).execute()
+        except:
+            sample_orders = {"data": []}
+        
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "summary": {
+                "raw_orders": raw_orders_count.count or 0,
+                "raw_payments": raw_payments_count.count or 0,
+                "processed_orders": orders_count.count or 0,
+                "processed_payments": payments_count.count or 0,
+            },
+            "sample_orders": sample_orders.data[:3] if sample_orders.data else [],
+            "message": "Use /api/integrations/test/create to create a test integration, then sync it!"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get test data summary: {str(e)}")
 
 @app.get("/api/market/pulse")
 async def get_market_pulse(industry: str = "organic-food"):
